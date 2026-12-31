@@ -43,6 +43,16 @@ fn main() -> Result<(), String> {
         ),
         ("mounted", base.clone()),
         (
+            "sending",
+            View {
+                transfers: vec![
+                    file(1, "Holiday 2026.mp4", 512_000_000, None),
+                    file(2, "Presentation.pdf", 0, None),
+                ],
+                ..base.clone()
+            },
+        ),
+        (
             "copying",
             View {
                 transfers: vec![

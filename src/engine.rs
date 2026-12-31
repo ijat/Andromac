@@ -9,16 +9,15 @@
 //! phone's folder structure. `tree` is never held across a call to the phone.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use chrono::TimeZone;
 use fuser::Errno;
 use mtp_rs::mtp::{Error as MtpError, NewObjectInfo, ObjectHandle, ObjectInfo, UploadPacing};
 use mtp_rs::{MtpDevice, Storage};
@@ -252,22 +251,26 @@ fn free_name(children: &HashMap<String, u64>, name: &str, word: &str) -> String 
         .unwrap_or_else(|| name.to_owned())
 }
 
+/// The phone sends wall-clock time without a zone; it is taken as this Mac's.
 fn modified(o: &ObjectInfo) -> SystemTime {
+    let local = |d: &mtp_rs::mtp::DateTime| {
+        let two = |n: u8| i8::try_from(n).ok();
+        jiff::civil::DateTime::new(
+            i16::try_from(d.year).ok()?,
+            two(d.month)?,
+            two(d.day)?,
+            two(d.hour)?,
+            two(d.minute)?,
+            two(d.second)?,
+            0,
+        )
+        .and_then(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .ok()
+    };
     o.modified
         .as_ref()
-        .and_then(|d| {
-            chrono::Local
-                .with_ymd_and_hms(
-                    d.year.into(),
-                    d.month.into(),
-                    d.day.into(),
-                    d.hour.into(),
-                    d.minute.into(),
-                    d.second.into(),
-                )
-                .earliest()
-        })
-        .map_or(SystemTime::UNIX_EPOCH, SystemTime::from)
+        .and_then(local)
+        .map_or(SystemTime::UNIX_EPOCH, |z| z.timestamp().into())
 }
 
 impl Engine {
@@ -279,7 +282,13 @@ impl Engine {
         if storages.is_empty() {
             return Err("The phone shows no storage. Unlock it and choose File transfer.".into());
         }
-        fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+        // Copies of the user's files wait in here: nobody else may read them.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&staging)
+            .and_then(|()| fs::set_permissions(&staging, Permissions::from_mode(0o700)))
+            .map_err(|e| format!("{}: {e}", staging.display()))?;
         let caps = device.capabilities();
         let writable = caps.can_upload && caps.can_delete && caps.can_rename;
         let mut root = Node::new(ROOT, "", true, 0);
@@ -750,8 +759,10 @@ impl Engine {
             at = p.parent;
         }
         folder.reverse();
+        // The folder is gone from the phone: keep the last entry, which still says where it was.
+        let storage = tree.nodes.get(&at).ok_or(Errno::ENOENT)?;
         let meta = Meta {
-            storage: tree.nodes[&at].name.clone(),
+            storage: storage.name.clone(),
             folder,
             name: n.name.clone(),
             replaces: n.handle.is_some() || !n.old.is_empty(),
@@ -1089,7 +1100,7 @@ impl Engine {
                 if at == ino {
                     return Err(Errno::EINVAL);
                 }
-                at = tree.nodes[&at].parent;
+                at = tree.nodes.get(&at).ok_or(Errno::ENOENT)?.parent;
             }
         }
         let (dir, handle, storage, local, pending) = {
@@ -1187,7 +1198,8 @@ impl Engine {
             .map(|(i, _)| *i)
             .collect();
         for i in waiting {
-            self.save_meta(&tree, i)?;
+            // The rename is done; an entry that cannot be written shows up when its file is sent.
+            let _ = self.save_meta(&tree, i);
         }
         Ok(())
     }
@@ -1258,7 +1270,7 @@ impl Engine {
             );
             tree.temps.insert(format!("{TEMP_PREFIX}{id}.tmp"));
             self.save_meta(&tree, ino).map_err(|_| MtpError::Io {
-                message: "could not write the journal on this Mac".into(),
+                message: "its folder is gone, or this Mac's disk is full".into(),
             })?;
             let dest = tree.nodes.get(&r.2).and_then(|p| p.handle);
             (r.0, r.1, r.2, dest, r.3, file, r.4, id, r.5)
@@ -1390,7 +1402,8 @@ impl Engine {
             };
             let meta = fs::read(dir.join("meta.json"))
                 .ok()
-                .and_then(|b| serde_json::from_slice::<Meta>(&b).ok());
+                .and_then(|b| serde_json::from_slice::<Meta>(&b).ok())
+                .filter(|m| safe_remote_name(&m.name));
             let Some(meta) = meta else {
                 // Never journaled: Finder's own files, or an edit that had not begun.
                 if dir.join("data").exists() {
@@ -1516,7 +1529,7 @@ fn read_full(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 fn copy_to_free_name(from: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
     let mut to = folder.join(name);
     let mut n = 2;
-    while to.exists() {
+    while to.symlink_metadata().is_ok() {
         to = folder.join(with_suffix(name, &format!("({n})")));
         n += 1;
     }
@@ -1536,6 +1549,55 @@ mod tests {
         assert!(safe_remote_name("a b.txt"));
         assert!(check_new_name("what?.txt").is_err());
         assert!(check_new_name("caf\u{e9}.txt").is_ok());
+    }
+
+    #[test]
+    fn a_folder_that_vanishes_does_not_take_a_waiting_file_along() {
+        use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+        let (phone, staging) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(phone.path().join("Trip")).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = VirtualDeviceConfig {
+            storages: vec![VirtualStorageConfig {
+                description: "S".into(),
+                capacity: 1 << 30,
+                backing_dir: phone.path().into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+        let device = rt
+            .block_on(MtpDevice::builder().open_virtual(config))
+            .unwrap();
+        let e = Engine::new(rt, device, staging.path().into()).unwrap();
+        assert_eq!(
+            staging.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let s = e.lookup(ROOT, "S").unwrap().ino;
+        let trip = e.lookup(s, "Trip").unwrap().ino;
+        let f = e.create(trip, "a.txt").unwrap().ino;
+        e.write(f, 0, b"kept").unwrap();
+        fs::remove_dir(phone.path().join("Trip")).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        {
+            let _ops = lock(&e.ops);
+            e.list_with_ops(s).unwrap();
+        }
+        e.release(f, true);
+        let start = Instant::now();
+        while lock(&e.tree).nodes[&f].tries == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "never tried");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Not sent anywhere else, and still here to be saved.
+        assert_eq!(fs::read_dir(phone.path()).unwrap().count(), 0);
+        let copy = e.save_copy(f, staging.path()).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), b"kept");
+        e.close();
     }
 
     #[test]

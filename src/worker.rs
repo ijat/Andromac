@@ -1,7 +1,6 @@
 //! The background thread that finds the phone, mounts it and follows it. The window only sends
 //! [`Command`]s and draws the latest [`View`].
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -124,10 +123,12 @@ struct Worker<R> {
 
 /// Where unsent files of one phone wait. The serial number itself is not written to disk.
 fn staging_dir(serial: &str) -> Option<PathBuf> {
-    let mut h = DefaultHasher::new();
-    serial.hash(&mut h);
+    // FNV-1a: the name must stay the same across Rust versions, or unsent files are stranded.
+    let h = serial.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
     let base = std::env::home_dir()?.join("Library/Application Support/Andromac");
-    Some(base.join(format!("{:016x}", h.finish())))
+    Some(base.join(format!("{h:016x}")))
 }
 
 fn blocked_text() -> String {
