@@ -1,0 +1,35 @@
+[package]
+name = "andromac"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Mount an Android phone's storage in Finder over MTP"
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ctrlc = { version = "3", features = ["termination"] }
+fuser = "=0.23.0"
+libc = "0.2"
+lune-ui = { git = "https://github.com/lune-rs/luneui-rs.git", tag = "v0.8.4" }
+mtp-rs = "=0.43.1"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+unicode-normalization = "0.1"
+winit = "0.30"
+
+[dev-dependencies]
+mtp-rs = { version = "=0.43.1", features = ["virtual-device"] }
+tempfile = "3"
+wgpu = "30"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Panics must unwind: a dead process leaves the volume mounted.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

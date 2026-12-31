@@ -1,0 +1,6 @@
+# Copy to .cargo/config.toml (gitignored) and replace <LUNEUI_RS> with your luneui-rs checkout.
+[patch."https://github.com/lune-rs/luneui-rs.git"]
+lune-ui = { path = "<LUNEUI_RS>/crates/lune-ui" }
+
+[env]
+ANDROMAC_FONT_DIR = "<LUNEUI_RS>/apps/gallery/assets"

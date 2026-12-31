@@ -1,5 +1,12 @@
-target/
+/target/
 .DS_Store
-.claude/
-.agent
+# machine-specific; copy .cargo/config.toml.example
+/.cargo/config.toml
+# local agent/config state
+/.agent
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+# secrets - keep the example, ignore the rest
 .env*
+!.env.example
